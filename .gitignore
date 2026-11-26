@@ -1,0 +1,17 @@
+# Build outputs
+build/
+*.app/
+*.icns
+tools/cutout
+
+# Personal / copyrighted custom character assets (keep local only)
+assets/inori_pet.png
+assets/inori_icon.png
+assets/custom_pet.png
+assets/custom_icon.png
+assets/*preview*.png
+
+# macOS clutter
+.DS_Store
+.AppleDouble
+.LSOverride
