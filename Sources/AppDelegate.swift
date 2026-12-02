@@ -90,20 +90,24 @@ final class FloatingPetPanel: NSPanel {
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var petPanel: FloatingPetPanel!
     private var hudPanel: FloatingPetPanel!
+    private var terminalPanel: FloatingTerminalPanel!
     private var hudHostingView: NSHostingView<ThinkingHUDView>!
     private var petHostingView: NSHostingView<InoriPetSpriteView>!
 
     private let monitor = OpenBotMonitor()
     private let uiState = PetUIState()
+    private let termState = TerminalUIState()
     private var config = PetConfig.load()
     private var cancellables = Set<AnyCancellable>()
     private var spriteImage: NSImage!
     private var iconImage: NSImage?
     private var petVisible = true
+    private var terminalVisible = false
+    private var lastAutoOpenedCommandId: String? = nil
     private var hiddenForFullscreen = false
     private var fullscreenTimer: Timer?
 
@@ -115,9 +119,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusBar()
         setupPetPanel()
         setupHudPanel()
+        setupTerminalPanel()
         bindReactiveUpdates()
 
         monitor.targetAgentId = config.pinnedAgentId
+        monitor.isTerminalWindowVisible = terminalVisible
         monitor.start()
 
         setupFullscreenMonitor()
@@ -182,6 +188,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         uiState.petSize = config.sizePreset.points
         uiState.hudMode = config.hudMode
         uiState.preferCharsPerSec = config.preferCharsPerSec
+        terminalVisible = config.terminalWindowOpen
+        termState.showOutput = config.terminalShowOutput
+        termState.alwaysOnTop = config.terminalAlwaysOnTop
+        termState.autoOpenOnCommand = config.terminalAutoOpen
     }
 
     // MARK: - Menu Bar Status Item (Compact Icon Only)
@@ -286,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             uiState: uiState,
             onToggleExpand: { [weak self] in self?.toggleManualHudExpand() },
             onOpenOpenBot: { [weak self] in self?.openOpenBotApp() },
+            onOpenTerminal: { [weak self] in self?.toggleTerminalWindow() },
             onToggleUnit: { [weak self] in self?.toggleSpeedUnit() }
         )
         let hosting = NSHostingView(rootView: root)
@@ -295,11 +306,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hudHostingView = hosting
     }
 
+    private func setupTerminalPanel() {
+        let initialFrame = resolvedTerminalInitialFrame()
+        let panel = FloatingTerminalPanel(
+            contentRect: initialFrame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "实时终端指令"
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.minSize = NSSize(width: 440, height: 300)
+        panel.level = config.terminalAlwaysOnTop ? .floating : .normal
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.delegate = self
+
+        let root = TerminalWindowView(
+            monitor: monitor,
+            termState: termState,
+            onToggleAlwaysOnTop: { [weak self] in self?.toggleTerminalAlwaysOnTop() },
+            onToggleShowOutput: { [weak self] in self?.toggleTerminalShowOutput() },
+            onOpenOpenBot: { [weak self] in self?.openOpenBotApp() }
+        )
+        let hosting = NSHostingView(rootView: root)
+        hosting.frame = NSRect(origin: .zero, size: initialFrame.size)
+        hosting.autoresizingMask = [.width, .height]
+        panel.contentView = hosting
+
+        terminalPanel = panel
+    }
+
+    private func resolvedTerminalInitialFrame() -> NSRect {
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let w = CGFloat(config.terminalWidth ?? 580)
+        let h = CGFloat(config.terminalHeight ?? 420)
+        let clampedW = min(max(w, 440), max(440, screenFrame.width - 40))
+        let clampedH = min(max(h, 300), max(300, screenFrame.height - 60))
+
+        if let x = config.terminalX, let y = config.terminalY {
+            let clampedX = min(max(CGFloat(x), screenFrame.minX + 12), screenFrame.maxX - clampedW - 12)
+            let clampedY = min(max(CGFloat(y), screenFrame.minY + 12), screenFrame.maxY - clampedH - 12)
+            return NSRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+        }
+        // Default: neatly positioned on the right-center side, clear of the pet in bottom-right
+        let defaultX = max(screenFrame.minX + 24, screenFrame.maxX - clampedW - 220)
+        let defaultY = max(screenFrame.minY + 48, screenFrame.minY + (screenFrame.height - clampedH) * 0.42)
+        return NSRect(x: defaultX, y: defaultY, width: clampedW, height: clampedH)
+    }
+
+    private func saveTerminalFrame() {
+        guard let panel = terminalPanel else { return }
+        let f = panel.frame
+        config.terminalX = Double(f.origin.x)
+        config.terminalY = Double(f.origin.y)
+        config.terminalWidth = Double(f.size.width)
+        config.terminalHeight = Double(f.size.height)
+        config.save()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === terminalPanel {
+            setTerminalWindowVisible(false)
+            return false
+        }
+        return true
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if (notification.object as? NSWindow) === terminalPanel {
+            saveTerminalFrame()
+        }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === terminalPanel {
+            saveTerminalFrame()
+        }
+    }
+
     private func bindReactiveUpdates() {
         monitor.$snapshot
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] snap in
                 self?.syncHudVisibilityAndLayout()
+                self?.handleAutoOpenTerminalIfNeeded(snap: snap)
             }
             .store(in: &cancellables)
 
@@ -312,6 +408,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             .store(in: &cancellables)
+    }
+
+    private func handleAutoOpenTerminalIfNeeded(snap: OpenBotSnapshot) {
+        guard config.terminalAutoOpen, !hiddenForFullscreen else { return }
+        guard let running = snap.terminalCommands.last(where: { $0.status.isRunning }) else { return }
+        if running.id != lastAutoOpenedCommandId {
+            lastAutoOpenedCommandId = running.id
+            if !terminalVisible {
+                setTerminalWindowVisible(true, activate: false)
+            }
+        }
     }
 
     // MARK: - Smart Positioning & Dynamic Sizing
@@ -493,6 +600,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !petPanel.isVisible { petPanel.orderFrontRegardless() }
             syncHudVisibilityAndLayout()
         }
+
+        if let tp = terminalPanel {
+            if !terminalVisible || hiddenForFullscreen {
+                if tp.isVisible { tp.orderOut(nil) }
+            } else {
+                if !tp.isVisible { tp.orderFrontRegardless() }
+            }
+        }
     }
 
     private func syncHudVisibilityAndLayout() {
@@ -618,6 +733,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hudParent = NSMenuItem(title: "思考与速度面板", action: nil, keyEquivalent: "")
         hudParent.submenu = hudSub
         menu.addItem(hudParent)
+
+        // Live Terminal Monitor 2nd-level submenu
+        let termSub = NSMenu()
+        termSub.autoenablesItems = false
+        let runningCmdCount = snap.terminalCommands.filter { $0.status.isRunning }.count
+        let totalCmdCount = snap.terminalCommands.count
+        let termStatusTitle: String = {
+            if runningCmdCount > 0 {
+                let latestSummary = snap.terminalCommands.last(where: { $0.status.isRunning })?.summary ?? "正在执行终端指令"
+                return "运行中：\(latestSummary)"
+            } else if totalCmdCount > 0 {
+                return "本会话已捕获 \(totalCmdCount) 条终端指令"
+            } else {
+                return "等待捕获终端指令…"
+            }
+        }()
+        let termStatusItem = NSMenuItem(title: termStatusTitle, action: nil, keyEquivalent: "")
+        termStatusItem.isEnabled = false
+        termSub.addItem(termStatusItem)
+        termSub.addItem(.separator())
+
+        let toggleTermItem = NSMenuItem(
+            title: terminalVisible ? "隐藏实时终端窗口" : "打开实时终端窗口",
+            action: #selector(toggleTerminalWindow),
+            keyEquivalent: "t"
+        )
+        toggleTermItem.target = self
+        toggleTermItem.state = terminalVisible ? .on : .off
+        termSub.addItem(toggleTermItem)
+
+        termSub.addItem(.separator())
+
+        let autoOpenTermItem = NSMenuItem(
+            title: "执行指令时自动弹出",
+            action: #selector(toggleTerminalAutoOpen),
+            keyEquivalent: ""
+        )
+        autoOpenTermItem.target = self
+        autoOpenTermItem.state = config.terminalAutoOpen ? .on : .off
+        termSub.addItem(autoOpenTermItem)
+
+        let showOutputItem = NSMenuItem(
+            title: "展开命令输出结果",
+            action: #selector(toggleTerminalShowOutput),
+            keyEquivalent: ""
+        )
+        showOutputItem.target = self
+        showOutputItem.state = config.terminalShowOutput ? .on : .off
+        termSub.addItem(showOutputItem)
+
+        let termTopItem = NSMenuItem(
+            title: "终端窗口始终置顶",
+            action: #selector(toggleTerminalAlwaysOnTop),
+            keyEquivalent: ""
+        )
+        termTopItem.target = self
+        termTopItem.state = config.terminalAlwaysOnTop ? .on : .off
+        termSub.addItem(termTopItem)
+
+        termSub.addItem(.separator())
+
+        let copyLatestCmdItem = NSMenuItem(
+            title: "复制最新一条指令",
+            action: #selector(copyLatestTerminalCommand),
+            keyEquivalent: ""
+        )
+        copyLatestCmdItem.target = self
+        copyLatestCmdItem.isEnabled = !snap.terminalCommands.isEmpty
+        termSub.addItem(copyLatestCmdItem)
+
+        let clearTermItem = NSMenuItem(
+            title: "清空当前终端显示",
+            action: #selector(clearTerminalDisplay),
+            keyEquivalent: ""
+        )
+        clearTermItem.target = self
+        clearTermItem.isEnabled = !snap.terminalCommands.isEmpty
+        termSub.addItem(clearTermItem)
+
+        let resetTermFrameItem = NSMenuItem(
+            title: "重置终端窗口位置",
+            action: #selector(resetTerminalWindowFrame),
+            keyEquivalent: ""
+        )
+        resetTermFrameItem.target = self
+        termSub.addItem(resetTermFrameItem)
+
+        let termParentTitle = runningCmdCount > 0 ? "实时终端指令（运行中）" : "实时终端指令"
+        let termParent = NSMenuItem(title: termParentTitle, action: nil, keyEquivalent: "")
+        termParent.submenu = termSub
+        menu.addItem(termParent)
 
         // Tracked agent submenu
         let agentSub = NSMenu()
@@ -763,5 +969,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleLaunchAtLogin() {
         PetConfig.toggleLaunchAtLogin()
+    }
+
+    // MARK: - Live Terminal Window Actions
+
+    private func setTerminalWindowVisible(_ visible: Bool, activate: Bool = true) {
+        terminalVisible = visible
+        config.terminalWindowOpen = visible
+        config.save()
+        monitor.isTerminalWindowVisible = visible
+
+        if visible && !hiddenForFullscreen {
+            terminalPanel.level = config.terminalAlwaysOnTop ? .floating : .normal
+            if activate {
+                NSApp.activate(ignoringOtherApps: true)
+                terminalPanel.makeKeyAndOrderFront(nil)
+            } else {
+                terminalPanel.orderFrontRegardless()
+            }
+            monitor.pollNow()
+        } else {
+            terminalPanel.orderOut(nil)
+        }
+    }
+
+    @objc private func toggleTerminalWindow() {
+        setTerminalWindowVisible(!terminalVisible)
+    }
+
+    @objc private func toggleTerminalAutoOpen() {
+        config.terminalAutoOpen.toggle()
+        termState.autoOpenOnCommand = config.terminalAutoOpen
+        config.save()
+    }
+
+    @objc private func toggleTerminalShowOutput() {
+        config.terminalShowOutput.toggle()
+        termState.showOutput = config.terminalShowOutput
+        config.save()
+    }
+
+    @objc private func toggleTerminalAlwaysOnTop() {
+        config.terminalAlwaysOnTop.toggle()
+        termState.alwaysOnTop = config.terminalAlwaysOnTop
+        config.save()
+        terminalPanel.level = config.terminalAlwaysOnTop ? .floating : .normal
+    }
+
+    @objc private func copyLatestTerminalCommand() {
+        guard let latest = monitor.snapshot.terminalCommands.last else { return }
+        termState.copyToClipboard(latest.command, label: "已复制最新指令")
+        uiState.showWhisper("已经帮你复制最新那条终端指令啦～", duration: 2.6)
+    }
+
+    @objc private func clearTerminalDisplay() {
+        let snap = monitor.snapshot
+        termState.clearCurrent(
+            sessionId: snap.externalSessionId,
+            latestStepIndex: snap.terminalCommands.last?.stepIndex
+        )
+    }
+
+    @objc private func resetTerminalWindowFrame() {
+        config.terminalX = nil
+        config.terminalY = nil
+        config.terminalWidth = nil
+        config.terminalHeight = nil
+        config.save()
+        let frame = resolvedTerminalInitialFrame()
+        terminalPanel.setFrame(frame, display: true, animate: true)
+        if !terminalVisible {
+            setTerminalWindowVisible(true)
+        }
     }
 }

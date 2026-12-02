@@ -14,6 +14,7 @@ swiftc -O -swift-version 5 \
   "$PROJECT_DIR/Sources/OpenBotMonitor.swift" \
   "$PROJECT_DIR/Sources/PetConfig.swift" \
   "$PROJECT_DIR/Sources/PetViews.swift" \
+  "$PROJECT_DIR/Sources/TerminalWindowView.swift" \
   "$PROJECT_DIR/Sources/AppDelegate.swift" \
   "$PROJECT_DIR/Sources/main.swift" \
   -o "$MACOS_DIR/InoriPet" \

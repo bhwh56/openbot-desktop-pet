@@ -8,7 +8,11 @@ Native macOS floating AI desktop pet for [OpenBot](https://openbot.run) — buil
 
 - **实时双通道监听（纯只读、不改动 OpenBot 数据）**
   - 只读监听本机 `~/Library/Application Support/OpenBot/openbot.db`（WAL 模式），支持自动跟随当前最活跃智能体或在菜单中锁定指定智能体，兼容 Gemini / Claude / Codex 等所有模型。
-  - 在 Antigravity 会话下自动融合 `~/.gemini/antigravity-acp/brain/<session>/.system_generated/logs/transcript.jsonl`，实时展示具体调用的工具名与官方精确 `output_tokens` 速度。
+  - 在 Antigravity 会话下自动融合 `~/.gemini/antigravity-acp/brain/<session>/.system_generated/logs/transcript.jsonl` 与 `transcript_full.jsonl`，实时展示具体调用的工具名、官方精确 `output_tokens` 速度，以及终端指令执行流。
+- **实时终端指令可视化窗口**
+  - 可在右键/菜单栏的「实时终端指令」二级菜单（或思考 HUD 右下角「终端」按钮）随时打开独立悬浮终端监控窗，支持「执行指令时自动弹出」、窗口始终置顶与位置尺寸记忆。
+  - 实时捕获当前会话发起的终端指令（`run_command`、`run_checks`、`manage_task` 等），展示完整命令行、动态运行计时、退出码以及自动清理 ANSI 转义码后的标准输出。
+  - 支持按「全部 / 运行中 / 失败」筛选、关键词搜索、长命令/长输出折叠展开、一键复制命令或输出、自动滚动到底部与仅清空视图（纯只读不删原日志）。
 - **实时思考与速度 HUD**
   - 动态展示运行状态（思考中 / 工具执行 / 回复生成 / 完成 / 待机）、当前模型与思考档位、本轮计时器。
   - 实时速度仪表（点击即可在 `tok/s` 与 `字/s` 之间切换）+ 樱粉渐变实时速度曲线图（Sparkline）+ 本轮与今日词元消耗统计。
@@ -64,11 +68,12 @@ open ~/Applications/InoriPet.app
 ```text
 openbot-desktop-pet/
 ├── Sources/
-│   ├── main.swift             # 应用入口
-│   ├── AppDelegate.swift      # 双透明浮窗、菜单栏图标、拖拽与全屏避让逻辑
-│   ├── OpenBotMonitor.swift   # 只读 SQLite WAL + transcript.jsonl 监听与速度计算
-│   ├── PetConfig.swift        # 本地偏好配置与 LaunchAgent 开机自启
-│   └── PetViews.swift         # SwiftUI 呼吸光环、粒子动画与毛玻璃思考 HUD
+│   ├── main.swift               # 应用入口
+│   ├── AppDelegate.swift        # 双透明浮窗、实时终端窗口、二级菜单与全屏避让逻辑
+│   ├── OpenBotMonitor.swift     # 只读 SQLite WAL + transcript/transcript_full 监听与指令解析
+│   ├── PetConfig.swift          # 本地偏好配置与 LaunchAgent 开机自启
+│   ├── PetViews.swift           # SwiftUI 呼吸光环、粒子动画与毛玻璃思考 HUD
+│   └── TerminalWindowView.swift # 实时终端指令悬浮窗（搜索、筛选、复制与输出折叠）
 ├── tools/
 │   └── cutout.swift           # 基于 macOS Vision 的透明抠图与圆形头像生成工具
 ├── assets/

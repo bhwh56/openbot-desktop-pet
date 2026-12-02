@@ -50,8 +50,20 @@ struct PetConfig: Codable {
     var pinnedAgentId: String? = nil
     var preferCharsPerSec: Bool = false
 
+    // Live terminal command viewer window preferences
+    var terminalWindowOpen: Bool = false
+    var terminalAutoOpen: Bool = false
+    var terminalShowOutput: Bool = true
+    var terminalAlwaysOnTop: Bool = true
+    var terminalX: Double? = nil
+    var terminalY: Double? = nil
+    var terminalWidth: Double? = nil
+    var terminalHeight: Double? = nil
+
     enum CodingKeys: String, CodingKey {
         case posX, posY, hudMode, sizePreset, alwaysOnTop, hideInFullscreen, pinnedAgentId, preferCharsPerSec
+        case terminalWindowOpen, terminalAutoOpen, terminalShowOutput, terminalAlwaysOnTop
+        case terminalX, terminalY, terminalWidth, terminalHeight
     }
 
     init() {}
@@ -66,6 +78,14 @@ struct PetConfig: Codable {
         hideInFullscreen = try c.decodeIfPresent(Bool.self, forKey: .hideInFullscreen) ?? true
         pinnedAgentId = try c.decodeIfPresent(String.self, forKey: .pinnedAgentId)
         preferCharsPerSec = try c.decodeIfPresent(Bool.self, forKey: .preferCharsPerSec) ?? false
+        terminalWindowOpen = try c.decodeIfPresent(Bool.self, forKey: .terminalWindowOpen) ?? false
+        terminalAutoOpen = try c.decodeIfPresent(Bool.self, forKey: .terminalAutoOpen) ?? false
+        terminalShowOutput = try c.decodeIfPresent(Bool.self, forKey: .terminalShowOutput) ?? true
+        terminalAlwaysOnTop = try c.decodeIfPresent(Bool.self, forKey: .terminalAlwaysOnTop) ?? true
+        terminalX = try c.decodeIfPresent(Double.self, forKey: .terminalX)
+        terminalY = try c.decodeIfPresent(Double.self, forKey: .terminalY)
+        terminalWidth = try c.decodeIfPresent(Double.self, forKey: .terminalWidth)
+        terminalHeight = try c.decodeIfPresent(Double.self, forKey: .terminalHeight)
     }
 
     static var supportDir: URL {

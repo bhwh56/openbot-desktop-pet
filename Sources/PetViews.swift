@@ -336,6 +336,7 @@ struct ThinkingHUDView: View {
     @ObservedObject var uiState: PetUIState
     let onToggleExpand: () -> Void
     let onOpenOpenBot: () -> Void
+    let onOpenTerminal: () -> Void
     let onToggleUnit: () -> Void
 
     private var snap: OpenBotSnapshot { monitor.snapshot }
@@ -568,6 +569,25 @@ struct ThinkingHUDView: View {
                 }
 
                 Spacer()
+
+                Button(action: onOpenTerminal) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text("终端")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundColor(InoriTheme.amber)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule()
+                            .fill(InoriTheme.amber.opacity(0.13))
+                            .overlay(Capsule().stroke(InoriTheme.amber.opacity(0.35), lineWidth: 0.6))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("打开/关闭实时终端指令窗口")
 
                 Button(action: onOpenOpenBot) {
                     Text("打开 OpenBot")

@@ -79,6 +79,52 @@ struct LiveStep: Identifiable, Equatable {
     }
 }
 
+enum TerminalCommandStatus: Equatable {
+    case running
+    case succeeded(Int)
+    case failed(Int)
+    case interrupted
+
+    var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+
+    var badgeText: String {
+        switch self {
+        case .running: return "运行中"
+        case .succeeded(let code): return "退出 \(code)"
+        case .failed(let code): return code >= 0 ? "失败 \(code)" : "错误"
+        case .interrupted: return "已中断"
+        }
+    }
+}
+
+struct TerminalCommandEntry: Identifiable, Equatable {
+    let id: String
+    let sessionId: String
+    let stepIndex: Int
+    let toolName: String
+    let summary: String
+    let command: String
+    let cwd: String?
+    let isDaemon: Bool
+    let status: TerminalCommandStatus
+    let startedAt: Date
+    let completedAt: Date?
+    let output: String
+
+    var durationSec: Double? {
+        guard let end = completedAt else { return nil }
+        return max(0, end.timeIntervalSince(startedAt))
+    }
+}
+
 struct OpenBotSnapshot: Equatable {
     var connected: Bool = false
     var state: PetActivityState = .disconnected
@@ -87,6 +133,7 @@ struct OpenBotSnapshot: Equatable {
     var modelDisplayName: String = "—"
     var effortDisplayName: String = ""
     var providerName: String = ""
+    var externalSessionId: String = ""
     var activeTurnId: String? = nil
     var turnStartedAt: Date? = nil
     var elapsedSec: Double = 0
@@ -105,6 +152,7 @@ struct OpenBotSnapshot: Equatable {
 
     // Steps & preview
     var steps: [LiveStep] = []
+    var terminalCommands: [TerminalCommandEntry] = []
     var liveThoughtExcerpt: String = ""
     var liveAnswerExcerpt: String = ""
     var lastCompletedSummary: String = ""
@@ -382,6 +430,13 @@ final class OpenBotMonitor: ObservableObject {
         didSet { pollNow() }
     }
 
+    /// Keep polling responsive when the live terminal window is visible
+    var isTerminalWindowVisible: Bool = false {
+        didSet {
+            if isTerminalWindowVisible { pollNow() }
+        }
+    }
+
     private let openBotSupportDir: URL
     private let dbURL: URL
     private let runMarkerURL: URL
@@ -397,6 +452,10 @@ final class OpenBotMonitor: ObservableObject {
     private var lastSeenTranscriptSize: UInt64 = 0
     private var cachedTranscriptPath: String = ""
     private var cachedTranscriptSteps: [TranscriptStep] = []
+    private var lastSeenFullTranscriptSize: UInt64 = 0
+    private var lastSeenFullTranscriptTurnRunning: Bool = false
+    private var cachedFullTranscriptPath: String = ""
+    private var cachedTerminalCommands: [TerminalCommandEntry] = []
     private var cachedAgents: [AgentInfo] = []
     private var lastAgentsFetch: Date = .distantPast
     private var cachedTodayTokens: Int = 0
@@ -404,6 +463,7 @@ final class OpenBotMonitor: ObservableObject {
     private var lastUsageFetch: Date = .distantPast
     private var lastUsageAgentId: String = ""
     private var lastWalSignature: String = ""
+    private var lastTranscriptFileSignature: String = ""
     private var lastFullPoll: Date = .distantPast
     private var lastSnapshot: OpenBotSnapshot = OpenBotSnapshot()
 
@@ -540,17 +600,30 @@ final class OpenBotMonitor: ObservableObject {
         return "\(s1):\(Int(m1 * 10)):\(s2):\(Int(m2 * 10))"
     }
 
+    private func transcriptSignature() -> String {
+        guard !cachedFullTranscriptPath.isEmpty else { return "" }
+        let fm = FileManager.default
+        guard let attr = try? fm.attributesOfItem(atPath: cachedFullTranscriptPath) else { return "" }
+        let sz = (attr[.size] as? UInt64) ?? 0
+        let mt = (attr[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(sz):\(Int(mt * 10))"
+    }
+
     private func pollOnce() {
         openDatabaseIfNeeded()
         let now = Date()
 
-        // Fast idle short-circuit: if idle and WAL hasn't changed, skip DB queries for up to 2.5s
+        // Fast idle short-circuit: skip DB queries if idle and neither WAL nor transcript changed
         let sig = walSignature()
+        let txSig = transcriptSignature()
         let wasActive = lastSnapshot.state.isActive || lastSnapshot.state == .done
-        if !wasActive && sig == lastWalSignature && now.timeIntervalSince(lastFullPoll) < 2.5 && db != nil {
+        let hasRunningCmd = lastSnapshot.terminalCommands.contains { $0.status.isRunning }
+        let shortCircuitLimit: TimeInterval = isTerminalWindowVisible ? 1.2 : 2.5
+        if !wasActive && !hasRunningCmd && sig == lastWalSignature && txSig == lastTranscriptFileSignature && now.timeIntervalSince(lastFullPoll) < shortCircuitLimit && db != nil {
             return
         }
         lastWalSignature = sig
+        lastTranscriptFileSignature = txSig
         lastFullPoll = now
 
         var next = OpenBotSnapshot()
@@ -617,13 +690,20 @@ final class OpenBotMonitor: ObservableObject {
 
         // 3. Load active provider session for model/effort/external_session_id
         var externalSessionId: String? = nil
-        let sessRows = queryRows(
+        var sessRows = queryRows(
             "SELECT provider, external_session_id, model, effort FROM projection_provider_sessions WHERE thread_id = ? AND state = 'active' ORDER BY updated_at DESC LIMIT 1",
             binds: [agent.threadId]
         )
+        if sessRows.isEmpty {
+            sessRows = queryRows(
+                "SELECT provider, external_session_id, model, effort FROM projection_provider_sessions WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1",
+                binds: [agent.threadId]
+            )
+        }
         if let sr = sessRows.first {
             next.providerName = sr[0] ?? ""
             externalSessionId = sr[1]
+            next.externalSessionId = externalSessionId ?? ""
             if let m = sr[2], !m.isEmpty { next.modelDisplayName = OpenBotFormatters.friendlyModel(m) }
             if let e = sr[3], !e.isEmpty { next.effortDisplayName = OpenBotFormatters.friendlyEffort(e) }
         }
@@ -788,6 +868,10 @@ final class OpenBotMonitor: ObservableObject {
         var turnExactOutTokens = 0
         var turnExactInTokens = 0
         let latestMessageStart = steps.map { $0.startedAt }.max() ?? .distantPast
+
+        if next.providerName == "antigravity", let extId = externalSessionId, !extId.isEmpty {
+            next.terminalCommands = loadTerminalCommands(sessionId: extId, isTurnRunning: isTurnRunning)
+        }
 
         if next.providerName == "antigravity", let extId = externalSessionId, !extId.isEmpty, let start = turnStart {
             let tSteps = loadTranscriptSteps(sessionId: extId)
@@ -987,6 +1071,271 @@ final class OpenBotMonitor: ObservableObject {
         lastSeenTranscriptSize = fileSize
         cachedTranscriptSteps = parsed
         return parsed
+    }
+
+    // MARK: - Live Terminal Command Parser (transcript_full.jsonl)
+
+    private func loadTerminalCommands(sessionId: String, isTurnRunning: Bool) -> [TerminalCommandEntry] {
+        let logDir = brainBaseURL
+            .appendingPathComponent(sessionId, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs", isDirectory: true)
+        let fullPath = logDir.appendingPathComponent("transcript_full.jsonl").path
+        let compactPath = logDir.appendingPathComponent("transcript.jsonl").path
+        let fm = FileManager.default
+        let path = fm.fileExists(atPath: fullPath) ? fullPath : compactPath
+
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let fileSize = attrs[.size] as? UInt64 else {
+            return []
+        }
+
+        if path == cachedFullTranscriptPath &&
+            fileSize == lastSeenFullTranscriptSize &&
+            isTurnRunning == lastSeenFullTranscriptTurnRunning {
+            return cachedTerminalCommands
+        }
+
+        guard let fh = FileHandle(forReadingAtPath: path) else {
+            return cachedTerminalCommands
+        }
+        defer { try? fh.close() }
+
+        let maxReadBytes: UInt64 = 900_000
+        var data: Data
+        if fileSize > maxReadBytes {
+            let offset = fileSize - maxReadBytes
+            do {
+                try fh.seek(toOffset: offset)
+                data = fh.readDataToEndOfFile()
+                // Drop partial first line after mid-file seek
+                if let nl = data.firstIndex(of: 0x0A) {
+                    data = data.suffix(from: data.index(after: nl))
+                }
+            } catch {
+                return cachedTerminalCommands
+            }
+        } else {
+            data = fh.readDataToEndOfFile()
+        }
+
+        guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return cachedTerminalCommands
+        }
+
+        var parsedObjects: [[String: Any]] = []
+        var byStepIndex: [Int: [String: Any]] = [:]
+        var maxPlannerStep = -1
+
+        for rawLine in content.components(separatedBy: "\n") {
+            guard !rawLine.isEmpty,
+                  let ld = rawLine.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: ld) as? [String: Any] else { continue }
+            parsedObjects.append(obj)
+            if let sIdx = obj["step_index"] as? Int {
+                byStepIndex[sIdx] = obj
+                if (obj["type"] as? String) == "PLANNER_RESPONSE" {
+                    maxPlannerStep = max(maxPlannerStep, sIdx)
+                }
+            }
+        }
+
+        var entries: [TerminalCommandEntry] = []
+        let now = Date()
+
+        for obj in parsedObjects {
+            guard (obj["type"] as? String) == "PLANNER_RESPONSE",
+                  let tcs = obj["tool_calls"] as? [[String: Any]], !tcs.isEmpty else { continue }
+
+            let pIdx = obj["step_index"] as? Int ?? 0
+            let pTime = OpenBotFormatters.parseDate(obj["created_at"] as? String) ?? now
+
+            for (offset, tc) in tcs.enumerated() {
+                guard let rawName = tc["name"] as? String else { continue }
+                let lowerName = rawName.lowercased()
+                let args = tc["args"] as? [String: Any] ?? [:]
+
+                var displayTool = rawName
+                var summary = Self.cleanStringArg(args["toolSummary"]) ?? ""
+                var commandText: String? = nil
+                let cwdText: String? = Self.cleanStringArg(args["cwd"])
+                let isDaemon = (args["IsDaemon"] as? Bool) ?? false
+
+                if lowerName == "run_command" {
+                    displayTool = "run_command"
+                    commandText = Self.cleanStringArg(args["CommandLine"])
+                    if summary.isEmpty { summary = "执行终端命令" }
+                } else if lowerName.contains("run_checks") {
+                    displayTool = "run_checks"
+                    if let cmds = args["commands"] as? [[String: Any]] {
+                        var lines: [String] = []
+                        for item in cmds {
+                            let cName = Self.cleanStringArg(item["name"]) ?? ""
+                            let cCmd = Self.cleanStringArg(item["command"]) ?? ""
+                            if !cName.isEmpty && !cCmd.isEmpty {
+                                lines.append("# \(cName)\n\(cCmd)")
+                            } else if !cCmd.isEmpty {
+                                lines.append(cCmd)
+                            }
+                        }
+                        if !lines.isEmpty {
+                            commandText = lines.joined(separator: "\n")
+                        }
+                    }
+                    if summary.isEmpty { summary = "批量终端检查" }
+                } else if lowerName == "manage_task" {
+                    displayTool = "manage_task"
+                    let action = Self.cleanStringArg(args["Action"]) ?? "status"
+                    let tid = Self.cleanStringArg(args["TaskId"]) ?? ""
+                    let inp = Self.cleanStringArg(args["Input"]) ?? ""
+                    var parts = ["manage_task", action]
+                    if !tid.isEmpty { parts.append(tid) }
+                    if !inp.isEmpty { parts.append("<< \(inp)") }
+                    commandText = parts.joined(separator: " ")
+                    if summary.isEmpty { summary = "后台任务操作 (\(action))" }
+                } else if lowerName == "bash" || lowerName == "shell" || lowerName == "execute_command" || lowerName == "run_shell_command" {
+                    displayTool = rawName
+                    commandText = Self.cleanStringArg(args["command"])
+                        ?? Self.cleanStringArg(args["cmd"])
+                        ?? Self.cleanStringArg(args["CommandLine"])
+                    if summary.isEmpty { summary = "执行终端命令" }
+                }
+
+                guard let cmd = commandText, !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    continue
+                }
+
+                let resObj = byStepIndex[pIdx + 1 + offset]
+                var status: TerminalCommandStatus
+                var startedAt = pTime
+                var completedAt: Date? = nil
+                var output = ""
+
+                if let res = resObj {
+                    let rawContent = (res["content"] as? String) ?? ""
+                    let parsedResult = Self.parseCommandResultContent(rawContent, fallbackStart: pTime, fallbackEnd: OpenBotFormatters.parseDate(res["created_at"] as? String))
+                    startedAt = parsedResult.startedAt
+                    completedAt = parsedResult.completedAt
+                    output = parsedResult.output
+
+                    let resStatus = (res["status"] as? String) ?? ""
+                    if let code = parsedResult.exitCode {
+                        status = (code == 0) ? .succeeded(0) : .failed(code)
+                    } else if resStatus == "ERROR" {
+                        status = .failed(-1)
+                    } else {
+                        status = .succeeded(0)
+                    }
+                } else {
+                    let hasLaterPlanner = pIdx < maxPlannerStep
+                    if !hasLaterPlanner && (isTurnRunning || now.timeIntervalSince(pTime) < 12.0) {
+                        status = .running
+                    } else {
+                        status = .interrupted
+                    }
+                }
+
+                entries.append(TerminalCommandEntry(
+                    id: "\(sessionId):\(pIdx):\(offset)",
+                    sessionId: sessionId,
+                    stepIndex: pIdx,
+                    toolName: displayTool,
+                    summary: summary,
+                    command: cmd,
+                    cwd: cwdText,
+                    isDaemon: isDaemon,
+                    status: status,
+                    startedAt: startedAt,
+                    completedAt: completedAt,
+                    output: output
+                ))
+            }
+        }
+
+        // Keep the latest 80 commands so scrolling stays fast and memory stays tiny
+        let trimmed = entries.count > 80 ? Array(entries.suffix(80)) : entries
+        cachedFullTranscriptPath = path
+        lastSeenFullTranscriptSize = fileSize
+        lastSeenFullTranscriptTurnRunning = isTurnRunning
+        cachedTerminalCommands = trimmed
+        return trimmed
+    }
+
+    private static func cleanStringArg(_ val: Any?) -> String? {
+        guard var s = val as? String else { return nil }
+        // In compact transcript.jsonl fallback, values can be JSON-quoted strings
+        if s.count >= 2 && s.hasPrefix("\"") && s.hasSuffix("\"") {
+            if let d = s.data(using: .utf8),
+               let unquoted = try? JSONDecoder().decode(String.self, from: d) {
+                s = unquoted
+            }
+        }
+        return s
+    }
+
+    private static func stripANSI(_ text: String) -> String {
+        guard text.contains("\u{1B}") else { return text }
+        guard let regex = try? NSRegularExpression(pattern: "\\u{1B}\\[[0-9;?]*[ -/]*[@-~]", options: []) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+    }
+
+    private static func parseCommandResultContent(_ raw: String, fallbackStart: Date, fallbackEnd: Date?) -> (startedAt: Date, completedAt: Date?, exitCode: Int?, output: String) {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+
+        var startedAt = fallbackStart
+        var completedAt = fallbackEnd
+        var exitCode: Int? = nil
+        var bodyStartIndex = 0
+        var foundOutputMarker = false
+
+        for (i, line) in lines.enumerated() {
+            if line.hasPrefix("Created At: ") {
+                let ts = String(line.dropFirst("Created At: ".count)).trimmingCharacters(in: .whitespaces)
+                if let d = OpenBotFormatters.parseDate(ts) { startedAt = d }
+                bodyStartIndex = i + 1
+                continue
+            }
+            if line.hasPrefix("Completed At: ") {
+                let ts = String(line.dropFirst("Completed At: ".count)).trimmingCharacters(in: .whitespaces)
+                if let d = OpenBotFormatters.parseDate(ts) { completedAt = d }
+                bodyStartIndex = i + 1
+                continue
+            }
+            if line.hasPrefix("Command exited with code ") {
+                let rest = line.dropFirst("Command exited with code ".count).trimmingCharacters(in: CharacterSet(charactersIn: ". \t"))
+                if let code = Int(rest) {
+                    exitCode = code
+                }
+                bodyStartIndex = i + 1
+                continue
+            }
+            if line == "Command output:" {
+                bodyStartIndex = i + 1
+                foundOutputMarker = true
+                break
+            }
+            if line.trimmingCharacters(in: .whitespaces).isEmpty && i <= bodyStartIndex + 1 {
+                bodyStartIndex = i + 1
+                continue
+            }
+            if !foundOutputMarker {
+                break
+            }
+        }
+
+        var body = bodyStartIndex < lines.count ? lines[bodyStartIndex...].joined(separator: "\n") : ""
+        body = stripANSI(body).trimmingCharacters(in: .newlines)
+
+        let maxOutputChars = 12_000
+        if body.count > maxOutputChars {
+            let prefixIdx = body.index(body.startIndex, offsetBy: maxOutputChars)
+            body = String(body[..<prefixIdx]) + "\n…（输出较长，已截断，共 \(body.count) 字符）"
+        }
+
+        return (startedAt: startedAt, completedAt: completedAt, exitCode: exitCode, output: body)
     }
 
     private static func todayStartUTCString() -> String {
